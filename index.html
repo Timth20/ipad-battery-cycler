@@ -33,6 +33,8 @@
   th, td { text-align: left; padding: 3px 4px; border-top: 1px solid #ddd; white-space: nowrap; }
   th { color: #555; font-weight: 500; border-top: 0; }
   #hint { color: #555; font-size: 13px; margin-top: 6px; }
+  #duty { width: 170px; vertical-align: middle; margin: 0 8px 0 0; }
+  #dutyV { display: inline-block; min-width: 3em; }
 </style>
 </head>
 <body>
@@ -42,6 +44,7 @@
   <div id="state">加载中…</div>
   <div class="row"><span>现在时间</span><span id="clock">–</span></div>
   <div class="row"><span>本段已运行</span><span id="seg">–</span></div>
+  <div class="row"><span>负载</span><span><input id="duty" type="range" min="5" max="100" step="5"><b id="dutyV">–</b></span></div>
   <div class="row"><span>GPU</span><span id="gpu">–</span></div>
   <div class="row"><span>CPU</span><span id="cpu">–</span></div>
   <div class="row"><span>今日 / 累计</span><span id="sum">–</span></div>
@@ -52,7 +55,7 @@
   <div id="hint"></div>
   <h2>运行记录（每段 = 一次放电）</h2>
   <table>
-    <thead><tr><th>开始</th><th>结束</th><th>时长</th><th>结束原因</th></tr></thead>
+    <thead><tr><th>开始</th><th>结束</th><th>时长</th><th>负载</th><th>结束原因</th></tr></thead>
     <tbody id="log"></tbody>
   </table>
   <div>
@@ -64,12 +67,13 @@
 <script>
 'use strict';
 /* =========================================================================
-   耗电机：页面在前台就把 GPU + CPU 压满；进后台就停；回前台 / 重新加载自动继续。
+   耗电机：页面在前台就让 GPU + CPU 按设定的负载干活（默认 30%，100% 才是压满）；
+   进后台就停；回前台 / 重新加载自动继续。
    不读电量、不发任何网络请求、不含任何 token。
    ========================================================================= */
 
 const $ = id => document.getElementById(id);
-const K_ARMED = 'bb.armed', K_LOG = 'bb.log', K_RELOAD = 'bb.lastReload';
+const K_ARMED = 'bb.armed', K_LOG = 'bb.log', K_RELOAD = 'bb.lastReload', K_DUTY = 'bb.duty';
 const LOG_MAX = 400;
 
 /* ---------- 存储（全部 try/catch：无痕模式等情况下页面照常工作） ---------- */
@@ -109,6 +113,15 @@ function sealOrphans(a) {
 const urlAuto = /[?&#]auto(=1)?(&|#|$)/.test(location.search + location.hash);
 let armed = urlAuto || store.get(K_ARMED) === '1';
 let running = false;
+
+/* 负载（占空比）：CPU / GPU 有百分之多少的时间在干活，其余时间歇着。
+   页面量不到瓦数，而且屏幕和待机是固定开销，所以「负载 50%」不等于「整机功耗 50%」。
+   默认 30% 是按「整机功耗大约减半」估的，准不准要看实际放电时长（运行记录里有）。
+   优先级：网址里的 load=数字 > 这台设备上次用滑块选的值 > 默认值。 */
+const DUTY_DEFAULT = 30, DUTY_MIN = 5;
+function toPct(v) { v = parseInt(v, 10); return v > 0 ? Math.min(100, Math.max(DUTY_MIN, v)) : 0; }
+const urlDuty = toPct((/[?&#]load=(\d+)/.exec(location.search + location.hash) || [])[1]);
+let dutyPct = urlDuty || toPct(store.get(K_DUTY)) || DUTY_DEFAULT;
 let curId = null, segStart = 0, hbTimer = 0;
 
 function openSegment() {
@@ -117,7 +130,7 @@ function openSegment() {
   segStart = now;
   mutateLog(a => {
     sealOrphans(a);
-    a.push({ id: curId, s: now, hb: now, e: null, r: '' });
+    a.push({ id: curId, s: now, hb: now, e: null, r: '', p: dutyPct });
   });
   hbTimer = setInterval(() => {
     const id = curId, t = Date.now();
@@ -135,6 +148,8 @@ function start() {
   if (running) return;
   running = true;
   openSegment();
+  cpu.setDuty(dutyPct / 100);
+  gpu.setDuty(dutyPct / 100);
   cpu.start();
   gpu.start();
   wakeLock(true);
@@ -148,6 +163,15 @@ function stop(reason) {
   wakeLock(false);
   closeSegment(reason);
   render();
+}
+// 改负载：正在跑的话收掉当前这段、按新负载另开一段，这样每段记录只对应一个负载
+function setDuty(p) {
+  p = toPct(p) || DUTY_DEFAULT;
+  if (p === dutyPct) return;
+  dutyPct = p; store.set(K_DUTY, String(p));
+  $('duty').value = p; $('dutyV').textContent = p + '%';
+  if (running) { stop('调整负载'); reconcile(); }
+  render(); renderLog();
 }
 function visible() { return document.visibilityState === 'visible'; }
 function reconcile(reason) {
@@ -174,14 +198,16 @@ function wakeLock(on) {
 }
 
 /* =========================================================================
-   CPU：一组 Web Worker 做浮点 + 整数 + 内存读写。每 40ms 让出一次，保证能收到停止消息。
+   CPU：一组 Web Worker 做浮点 + 整数 + 内存读写。
+   满载：连续干 40ms 让出一次（保证能收到消息）。
+   降载：每个线程每 100ms 左右只干 duty 那一段，其余时间睡；各线程错开起跑，合起来是平的。
    ========================================================================= */
 const cpu = (() => {
   const src = `
-    let run = false, ops = 0, x = (Math.random() * 4294967296) >>> 0 || 88172645;
+    let run = false, duty = 1, ops = 0, busy = 0, x = (Math.random() * 4294967296) >>> 0 || 88172645;
     const N = 1 << 18, a = new Float64Array(N), u = new Uint32Array(N);
-    function chunk() {
-      const end = performance.now() + 40;
+    function chunk(ms) {
+      const end = performance.now() + ms;
       do {
         for (let i = 0; i < 20000; i++) {
           x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
@@ -192,14 +218,25 @@ const cpu = (() => {
         ops += 20000;
       } while (performance.now() < end);
     }
-    function loop() { if (!run) return; chunk(); setTimeout(loop, 0); }
+    // 歇多久按「这次实际干了多久」算，计时器不准也不会让占空比越跑越偏
+    function loop() {
+      if (!run) return;
+      const t = performance.now();
+      chunk(duty >= 1 ? 40 : Math.max(2, 100 * duty));
+      const el = performance.now() - t;
+      busy += el;
+      setTimeout(loop, duty >= 1 ? 0 : el * (1 - duty) / duty);
+    }
     onmessage = e => {
-      if (e.data === 'start' && !run) { run = true; loop(); }
-      if (e.data === 'stop') run = false;
+      const m = e.data;
+      if (typeof m === 'number') duty = m;
+      else if (m === 'start' && !run) { run = true; setTimeout(loop, Math.random() * 100); }
+      else if (m === 'stop') run = false;
     };
-    setInterval(() => { postMessage(ops); ops = 0; }, 1000);
+    setInterval(() => { postMessage([ops, busy]); ops = 0; busy = 0; }, 1000);
   `;
   let url = null, workers = [], rate = 0, acc = 0, peak = 0, rateTimer = 0;
+  let duty = 1, busyAcc = 0, busyRate = 0;
   // Safari 可能少报核心数；多开几个线程无害（系统会分时），所以至少开 10 个
   const count = Math.min(16, Math.max(navigator.hardwareConcurrency || 0, 10));
   return {
@@ -210,24 +247,36 @@ const cpu = (() => {
         url = url || URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
         for (let i = 0; i < count; i++) {
           const w = new Worker(url);
-          w.onmessage = e => { acc += e.data; };
+          w.onmessage = e => { acc += e.data[0]; busyAcc += e.data[1]; };
           w.onerror = () => {};
+          w.postMessage(duty);
           w.postMessage('start');
           workers.push(w);
         }
       } catch (e) { this.err = String(e); }
-      rateTimer = setInterval(() => { rate = acc; acc = 0; if (rate > peak) peak = rate; }, 1000);
+      rateTimer = setInterval(() => {
+        rate = acc; acc = 0; busyRate = busyAcc; busyAcc = 0;
+        if (rate > peak) peak = rate;
+      }, 1000);
     },
     stop() {
       for (const w of workers) { try { w.terminate(); } catch (e) {} }
-      workers = []; clearInterval(rateTimer); rate = 0; acc = 0;
+      workers = []; clearInterval(rateTimer); rate = 0; acc = 0; busyRate = 0; busyAcc = 0;
+    },
+    setDuty(d) {
+      if (d === duty) return;
+      duty = d; peak = 0;                 // 峰值只在同一个负载下才有可比性
+      for (const w of workers) w.postMessage(d);
     },
     status() {
       if (this.err) return '启动失败：' + this.err;
       if (!workers.length) return '已停';
       const pct = peak ? Math.round(rate / peak * 100) : 0;
-      return workers.length + ' 线程 · ' + (rate / 1e6).toFixed(0) + ' M/s（峰值的 ' + pct + '%）';
+      return workers.length + ' 线程 · ' + (duty < 1 ? '占空 ' + Math.round(duty * 100) + '% · ' : '')
+        + (rate / 1e6).toFixed(0) + ' M/s（峰值的 ' + pct + '%）';
     },
+    // 调试 / 测试用：measured = 各线程实际干活时间占比
+    _debug() { return { duty, workers: workers.length, rate, measured: workers.length ? busyRate / (workers.length * 1000) : 0 }; },
   };
 })();
 
@@ -236,6 +285,7 @@ const cpu = (() => {
    隐藏面消除把重复的层优化掉）。用 fenceSync 测「这一批 GPU 实际算了多久」，
    算完立刻提交下一批 → GPU 始终有活干，但主线程不被阻塞、命令也不会堆积。
    自动调节：每批耗时向 TARGET_MS 靠拢；丢上下文后降档并自动重建。
+   降载：一批算完后先歇一会儿再提交下一批，歇的时间 = 这批耗时 × (1 − duty) / duty。
    ========================================================================= */
 const gpu = (() => {
   const TARGET_MS = 50;         // 每批 GPU 工作量的目标耗时
@@ -279,6 +329,7 @@ const gpu = (() => {
   let load = 0.25, iter = 64, loadCap = LOAD_MAX, capUntil = 0, lastLossAt = 0;
   let sync = null, tSubmit = 0, lastMs = 0, emaMs = 0, t0 = performance.now();
   let losses = 0, stalls = 0, rebuilds = 0, timer = 0, restoreTimer = 0, batches = 0;
+  let duty = 1, nextAt = 0, busyMs = 0;
 
   function makeCanvas() {
     if (canvas) canvas.remove();
@@ -407,11 +458,12 @@ const gpu = (() => {
 
   function tick() {
     if (!on) return;
-    timer = setTimeout(tick, 4);
+    const now = performance.now(), rest = nextAt - now;
+    // 等 GPU 算完时每 4ms 看一眼；歇着的时候直接睡到该提交下一批为止
+    timer = setTimeout(tick, rest > 4 ? Math.min(rest, 250) : 4);
     if (!gl || lost) return;
     try {
       if (gl.isContextLost()) return;
-      const now = performance.now();
       if (sync) {
         const st = gl.clientWaitSync(sync, 0, 0);
         if (st === gl.TIMEOUT_EXPIRED) {
@@ -422,9 +474,12 @@ const gpu = (() => {
           if (stalls % 3 === 0) { rebuild(); return; }
         } else {
           gl.deleteSync(sync); sync = null;
-          adjust(now - tSubmit);
+          const ms = now - tSubmit;
+          adjust(ms); busyMs += ms;
+          nextAt = duty >= 1 ? 0 : now + ms * (1 - duty) / duty;
         }
       }
+      if (now < nextAt) return;
       submit();
     } catch (e) {
       console.warn('GL tick failed', e);
@@ -438,10 +493,11 @@ const gpu = (() => {
       if (on) return;
       on = true; rebuilds = 0;
       if (!canvas || !gl || lost) { makeCanvas(); init(); }
-      sync = null; emaMs = 0;
+      sync = null; emaMs = 0; nextAt = 0;
       load = Math.min(load, 0.25);
       tick();
     },
+    setDuty(d) { duty = d; nextAt = 0; },
     stop() {
       on = false; clearTimeout(timer); clearTimeout(restoreTimer);
       if (gl && sync) { try { gl.deleteSync(sync); } catch (e) {} }
@@ -452,14 +508,15 @@ const gpu = (() => {
       if (!on) return '已停';
       if (lost || !gl) return '上下文丢失，恢复中…（累计 ' + losses + ' 次）';
       return load.toFixed(1) + ' 层 · ' + Math.round(emaMs || lastMs) + ' ms/批'
+        + (duty < 1 ? ' · 占空 ' + Math.round(duty * 100) + '%' : '')
         + (losses || stalls ? ' · 丢失 ' + losses + ' 卡顿 ' + stalls : '');
     },
     // 调试 / 测试用
-    _debug() { return { on, lost, load, iter, emaMs, losses, stalls, rebuilds, batches, hasGl: !!gl }; },
+    _debug() { return { on, lost, load, iter, emaMs, losses, stalls, rebuilds, batches, hasGl: !!gl, duty, busyMs }; },
     _lose() { const x = gl && gl.getExtension('WEBGL_lose_context'); if (x) x.loseContext(); return !!x; },
   };
 })();
-window.__bb = { gpu, cpu, state: () => ({ armed, running }) };
+window.__bb = { gpu, cpu, setDuty, state: () => ({ armed, running, dutyPct, urlDuty }) };
 
 /* =========================================================================
    界面
@@ -476,13 +533,15 @@ function render() {
   $('clock').textContent = fmtT(now) + ':' + p2(new Date(now).getSeconds());
   const st = $('state'), dot = $('dot');
   if (!armed) { st.textContent = '未启用：请点一次「开始」'; dot.className = ''; }
-  else if (running) { st.textContent = '运行中 · 全速耗电'; dot.className = 'on'; }
+  else if (running) { st.textContent = dutyPct >= 100 ? '运行中 · 全速耗电' : '运行中 · 负载 ' + dutyPct + '%'; dot.className = 'on'; }
   else { st.textContent = '已暂停（页面不在前台）'; dot.className = 'wait'; }
   $('btnStart').hidden = armed; $('btnStop').hidden = !armed;
-  $('hint').textContent = armed
-    ? '已启用：页面在前台就自动满载，进后台自动停。' + (urlAuto ? '（网址带 auto，每次打开都会自动开始）' : '')
+  $('hint').textContent = (armed
+    ? '已启用：页面在前台就自动开跑，进后台自动停。' + (urlAuto ? '（网址带 auto，每次打开都会自动开始）' : '')
     : (urlAuto ? '已手动停止。这个网址带 auto，重新打开会再次自动开始。'
-               : '每台设备第一次需要手动点「开始」，之后打开页面会自动开始。');
+               : '每台设备第一次需要手动点「开始」，之后打开页面会自动开始。'))
+    + (urlDuty ? ' 负载以网址里的 load=' + urlDuty + ' 为准，拖滑块只管这一次打开。'
+               : ' 负载记在这台设备上（默认 ' + DUTY_DEFAULT + '%）；自动化里想固定成别的值，在网址后面加 &load=数字。');
   $('seg').textContent = running ? fmtD(now - segStart) : '–';
   $('gpu').textContent = gpu.status();
   $('cpu').textContent = cpu.status();
@@ -501,22 +560,27 @@ function renderLog() {
   const rows = a.slice(-40).reverse().map(s => {
     const live = s.e == null && s.id === curId;
     const end = s.e != null ? s.e : (live ? now : (s.hb || s.s));
+    // 老记录没有 p 字段：那时候只有满载
     return '<tr><td>' + fmtT(s.s) + '</td><td>' + (live ? '进行中' : fmtT(end)) + '</td><td>' + fmtD(end - s.s)
-      + '</td><td>' + (live ? '' : (s.r || '中断')) + '</td></tr>';
+      + '</td><td>' + (s.p || 100) + '%</td><td>' + (live ? '' : (s.r || '中断')) + '</td></tr>';
   });
-  $('log').innerHTML = rows.join('') || '<tr><td colspan="4">还没有记录</td></tr>';
+  $('log').innerHTML = rows.join('') || '<tr><td colspan="5">还没有记录</td></tr>';
 }
 
 function logText() {
   return readLog().map(s => {
     const end = s.e != null ? s.e : (s.hb || s.s);
     const f = t => new Date(t).getFullYear() + '-' + fmtT(t);
-    return f(s.s) + '\t' + f(end) + '\t' + Math.round((end - s.s) / 60000) + ' 分钟\t' + (s.e != null ? s.r : '进行中');
+    return f(s.s) + '\t' + f(end) + '\t' + Math.round((end - s.s) / 60000) + ' 分钟\t负载 ' + (s.p || 100) + '%\t'
+      + (s.e != null ? s.r : '进行中');
   }).join('\n');
 }
 
 $('btnStart').onclick = () => { armed = true; store.set(K_ARMED, '1'); reconcile(); render(); };
 $('btnStop').onclick = () => { armed = false; store.del(K_ARMED); stop('手动停止'); render(); renderLog(); };
+$('duty').value = dutyPct; $('dutyV').textContent = dutyPct + '%';
+$('duty').oninput = () => { $('dutyV').textContent = $('duty').value + '%'; };   // 拖动中只更新数字
+$('duty').onchange = () => setDuty($('duty').value);                              // 松手才生效
 $('btnClear').onclick = () => {
   if (!confirm('清空全部运行记录？')) return;
   mutateLog(a => { const keep = a.filter(s => s.id === curId); a.length = 0; a.push(...keep); });
